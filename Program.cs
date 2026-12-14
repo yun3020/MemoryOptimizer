@@ -470,6 +470,33 @@ namespace MemoryOptimizer
         }
     }
 
+    internal sealed class ThresholdMonitor
+    {
+        internal void ResetThreshold() { triggered = false; }
+        private bool triggered;
+        private readonly Stopwatch cooldown = new Stopwatch();
+
+        public void RecordCleanup()
+        {
+            cooldown.Restart();
+        }
+
+        public bool Check(ulong used, ulong total, decimal gb, decimal percent)
+        {
+            if (total == 0 || used > total) return false;
+            bool high = used >= gb * 1073741824m || used * 100m >= total * percent;
+            if (!high)
+            {
+                triggered = false;
+                return false;
+            }
+            if (triggered || (cooldown.IsRunning && cooldown.Elapsed.TotalSeconds < 60))
+                return false;
+            triggered = true;
+            return true;
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private readonly MemoryBar _memoryBar;
@@ -482,13 +509,18 @@ namespace MemoryOptimizer
         private readonly Timer _autoTimer;
         private readonly Timer _memoryTimer;
 
+        private readonly ThresholdMonitor _monitor = new ThresholdMonitor();
+        private readonly CheckBox _threshold = new CheckBox();
+        private readonly NumericUpDown _gb = new NumericUpDown();
+        private readonly NumericUpDown _percent = new NumericUpDown();
+
         public MainForm()
         {
             Text = "内存优化器";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            ClientSize = new Size(420, 238);
+            ClientSize = new Size(420, 298);
             BackColor = Theme.Background;
             ForeColor = Theme.TextPrimary;
             Font = new Font("Microsoft YaHei UI", 10F);
@@ -521,7 +553,7 @@ namespace MemoryOptimizer
 
             _autoCheck = new CheckBox
             {
-                Text = "自动优化：每",
+                Text = "定时优化：每",
                 AutoSize = false,
                 Location = new Point(0, 124),
                 ForeColor = Theme.TextPrimary,
@@ -559,23 +591,51 @@ namespace MemoryOptimizer
             _intervalInput.Location = new Point(_autoCheck.Right + 8, 121);
             minutesLabel.Location = new Point(_intervalInput.Right + 8, 124);
 
+            _threshold.Text = "占用达到";
+            _threshold.AutoSize = true;
+            _threshold.Location = new Point(47, 159);
+            _gb.SetBounds(142, 156, 70, 26);
+            _gb.Maximum = 65536;
+            _gb.Minimum = 0.1m;
+            _gb.DecimalPlaces = 1;
+            _gb.Increment = 0.5m;
+            _gb.Value = 14;
+            _percent.SetBounds(272, 156, 60, 26);
+            _percent.Minimum = 1;
+            _percent.Maximum = 100;
+            _percent.Value = 90;
+            _threshold.CheckedChanged += delegate
+            {
+                _monitor.ResetThreshold();
+                _gb.Enabled = _percent.Enabled = !_threshold.Checked;
+            };
+            Controls.AddRange(new Control[] {
+                _threshold, _gb, _percent,
+                new Label { Text = "GB 或", AutoSize = true, Location = new Point(218, 159) },
+                new Label { Text = "%", AutoSize = true, Location = new Point(338, 159) },
+                new Label { Text = "任一达标即优化一次，回落后可再次触发，冷却 60 秒",
+                    TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.TextSecondary,
+                    Font = new Font("Microsoft YaHei UI", 9F),
+                    Location = new Point(10, 187), Size = new Size(400, 24) }
+            });
+
             _statusLabel = new Label
             {
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(24, 158),
+                Location = new Point(24, 218),
                 Size = new Size(372, 20),
                 Font = new Font("Microsoft YaHei UI", 9F),
                 ForeColor = Theme.TextSecondary,
                 BackColor = Theme.Background,
-                Text = "自动优化未开启"
+                Text = "定时优化未开启"
             };
 
             _resultLabel = new Label
             {
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(24, 182),
+                Location = new Point(24, 242),
                 Size = new Size(372, 46),
                 ForeColor = Theme.TextPrimary,
                 BackColor = Theme.Background,
@@ -603,10 +663,10 @@ namespace MemoryOptimizer
 
         private void OnMemoryTimerTick(object sender, EventArgs e)
         {
-            RefreshMemoryDisplay();
+            RefreshMemoryDisplay(true);
         }
 
-        private void RefreshMemoryDisplay()
+        private void RefreshMemoryDisplay(bool checkThreshold = false)
         {
             ulong total;
             ulong available;
@@ -621,6 +681,9 @@ namespace MemoryOptimizer
                 Program.FormatBytes(total),
                 Program.FormatBytes(available),
                 percent);
+            if (checkThreshold && _threshold.Checked &&
+                _monitor.Check(used, total, _gb.Value, _percent.Value))
+                RunOptimize("占用达标");
         }
 
         private void OnAutoCheckedChanged(object sender, EventArgs e)
@@ -631,14 +694,14 @@ namespace MemoryOptimizer
                 ApplyAutoInterval();
                 _autoTimer.Start();
                 _statusLabel.Text = string.Format(
-                    "自动优化已开启，每 {0} 分钟运行一次",
+                    "定时优化已开启，每 {0} 分钟运行一次",
                     (int)_intervalInput.Value);
             }
             else
             {
                 _autoTimer.Stop();
                 _intervalInput.Enabled = true;
-                _statusLabel.Text = "自动优化未开启";
+                _statusLabel.Text = "定时优化未开启";
             }
         }
 
@@ -648,7 +711,7 @@ namespace MemoryOptimizer
             {
                 ApplyAutoInterval();
                 _statusLabel.Text = string.Format(
-                    "自动优化已开启，每 {0} 分钟运行一次",
+                    "定时优化已开启，每 {0} 分钟运行一次",
                     (int)_intervalInput.Value);
             }
         }
@@ -660,7 +723,7 @@ namespace MemoryOptimizer
 
         private void OnAutoTick(object sender, EventArgs e)
         {
-            RunOptimize("上次自动优化");
+            RunOptimize("上次定时优化");
         }
 
         private void OnOptimizeClick(object sender, EventArgs e)
@@ -672,9 +735,15 @@ namespace MemoryOptimizer
         {
             _optimizeButton.Enabled = false;
             _resultLabel.Text = "正在优化，请稍候…";
-            Application.DoEvents();
+            _resultLabel.Refresh();
 
             OptimizeResult result = Program.DoOptimize();
+            _monitor.RecordCleanup();
+            if (source == "占用达标" && _autoTimer.Enabled)
+            {
+                _autoTimer.Stop();
+                _autoTimer.Start();
+            }
 
             RefreshMemoryDisplay();
             _resultLabel.Text = string.Format(
