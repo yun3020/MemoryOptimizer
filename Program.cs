@@ -474,6 +474,22 @@ namespace MemoryOptimizer
     {
         internal void ResetThreshold() { triggered = false; }
         private bool triggered;
+        private const int CooldownMinutes = 10;
+        private static readonly TimeSpan Duration = TimeSpan.FromMinutes(CooldownMinutes);
+        private TimeSpan Remaining
+        {
+            get { return cooldown.IsRunning ? Duration - cooldown.Elapsed : TimeSpan.Zero; }
+        }
+
+        public string Status(bool enabled)
+        {
+            if (!enabled) return "任一达标即优化一次，回落后可再次触发，冷却 " + CooldownMinutes + " 分钟";
+            int seconds = (int)Math.Ceiling(Remaining.TotalSeconds);
+            if (seconds > 0)
+                return string.Format("冷却剩余 {0:00}:{1:00}  ·  {2}", seconds / 60, seconds % 60,
+                    triggered ? "等待两项均回落" : "冷却结束后按当前占用判断");
+            return triggered ? "已触发  ·  等待两项均回落后重新监测" : "监测中  ·  任一项达标即优化一次";
+        }
         private readonly Stopwatch cooldown = new Stopwatch();
 
         public void RecordCleanup()
@@ -490,7 +506,7 @@ namespace MemoryOptimizer
                 triggered = false;
                 return false;
             }
-            if (triggered || (cooldown.IsRunning && cooldown.Elapsed.TotalSeconds < 60))
+            if (triggered || Remaining > TimeSpan.Zero)
                 return false;
             triggered = true;
             return true;
@@ -509,6 +525,12 @@ namespace MemoryOptimizer
         private readonly Timer _autoTimer;
         private readonly Timer _memoryTimer;
 
+        private readonly Label _thresholdHint = new Label
+        {
+            TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.TextSecondary,
+            Font = new Font("Microsoft YaHei UI", 9F),
+            Location = new Point(10, 187), Size = new Size(400, 24)
+        };
         private readonly ThresholdMonitor _monitor = new ThresholdMonitor();
         private readonly CheckBox _threshold = new CheckBox();
         private readonly NumericUpDown _gb = new NumericUpDown();
@@ -607,16 +629,14 @@ namespace MemoryOptimizer
             _threshold.CheckedChanged += delegate
             {
                 _monitor.ResetThreshold();
+                _thresholdHint.Text = _monitor.Status(_threshold.Checked);
                 _gb.Enabled = _percent.Enabled = !_threshold.Checked;
             };
             Controls.AddRange(new Control[] {
                 _threshold, _gb, _percent,
                 new Label { Text = "GB 或", AutoSize = true, Location = new Point(218, 159) },
                 new Label { Text = "%", AutoSize = true, Location = new Point(338, 159) },
-                new Label { Text = "任一达标即优化一次，回落后可再次触发，冷却 60 秒",
-                    TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.TextSecondary,
-                    Font = new Font("Microsoft YaHei UI", 9F),
-                    Location = new Point(10, 187), Size = new Size(400, 24) }
+                _thresholdHint
             });
 
             _statusLabel = new Label
@@ -681,6 +701,8 @@ namespace MemoryOptimizer
                 Program.FormatBytes(total),
                 Program.FormatBytes(available),
                 percent);
+            _thresholdHint.Text = _threshold.Checked && (total == 0 || used > total)
+                ? "暂时无法读取内存，正在重试" : _monitor.Status(_threshold.Checked);
             if (checkThreshold && _threshold.Checked &&
                 _monitor.Check(used, total, _gb.Value, _percent.Value))
                 RunOptimize("占用达标");
